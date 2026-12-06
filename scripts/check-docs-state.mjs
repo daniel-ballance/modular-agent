@@ -20,8 +20,11 @@ const root = args.length ? resolve(args[1]) : fileURLToPath(new URL("..", import
 const adrIndex = "docs/adr/README.md";
 const sdkIndex = "docs/sdk/README.md";
 const adrFile = /^docs\/adr\/\d{4}-[^/]+\.md$/;
+const skillFile = /^\.agents\/skills\/([^/]+)\/SKILL\.md$/;
 const gapHeading = /^(?:known gaps|gaps|findings)\b|\b(?:gaps|findings)$|^remaining$|^remaining\b.*\b(?:work|gaps)$|^proposed\b.*\btext\b|^proposed, not yet written$/i;
 const historicalGaps = /^(?:docs\/(?:adr|research|pressure-test)\/)|\/docs\/clean-room\//;
+const normativeDoc = /^(?:docs\/(?:contracts|security|telemetry|conformance)\.md|docs\/(?:bindings|sdk|reference|adr)\/)/;
+const rfc2119Word = /\b(?:MUST|SHOULD|MAY)\b/;
 const issueUrl = /https?:\/\/[^\s<>()[\]]+\/issues\/[1-9]\d*\b/;
 const issueNumber = /(?:^|[\s(\[]|[\w.-]+\/[\w.-]+)#\d*[1-9]\d*\b/;
 const release = /^v?(\d+\.\d+\.\d+)$/;
@@ -530,6 +533,71 @@ function checkNodePackage(file, text, version) {
   }
 }
 
+function checkRfc2119(file, tree) {
+  if (normativeDoc.test(file) || historicalGaps.test(file)) return;
+  for (const node of walk(tree, ["code", "inlineCode", "html"])) {
+    if (node.type === "text" && rfc2119Word.test(node.value)) {
+      const match = node.value.match(rfc2119Word)[0];
+      fail(file, node.position.start.line, `RFC 2119 keyword "${match}" outside a normative document`, "Use lowercase prose or backticks");
+    }
+  }
+}
+
+function checkSkillFrontmatter(file, text) {
+  const dirName = file.match(skillFile)?.[1];
+  if (!dirName) return;
+  const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) {
+    fail(file, 1, "Skill file is missing YAML frontmatter", `Add frontmatter with name: ${dirName} and a non-empty description`);
+    return;
+  }
+  const fields = new Map();
+  for (const line of linesOf(match[1])) {
+    const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (kv) fields.set(kv[1], kv[2].trim().replace(/^["']|["']$/g, ""));
+  }
+  if (fields.get("name") !== dirName) {
+    fail(file, 1, `Skill frontmatter name is ${JSON.stringify(fields.get("name") ?? null)}`, `Set name: ${dirName} to match its directory`);
+  }
+  if (!fields.get("description")) {
+    fail(file, 1, "Skill frontmatter description is missing", "Add a concise description");
+  }
+}
+
+function checkExtraReleaseVersions(version, trackedSet) {
+  if (trackedSet.has("README.md")) {
+    const readme = read("README.md");
+    const status = first(linesOf(readme), /^Status:\s*\*\*(\d+\.\d+\.\d+),/);
+    if (status.value !== undefined) checkVersion("README.md", status, version, "README status version");
+  }
+  if (trackedSet.has(".github/ISSUE_TEMPLATE/bug.yml")) {
+    const bug = read(".github/ISSUE_TEMPLATE/bug.yml");
+    const placeholder = first(linesOf(bug), /^\s*placeholder:\s*ma\s+(\d+\.\d+\.\d+)\b/);
+    if (placeholder.value !== undefined) checkVersion(".github/ISSUE_TEMPLATE/bug.yml", placeholder, version, "Bug template ma --version example");
+  }
+  if (trackedSet.has("typescript/package-lock.json")) {
+    try {
+      const lock = JSON.parse(read("typescript/package-lock.json"));
+      for (const [pkgPath, entry] of Object.entries(lock?.packages ?? {})) {
+        if (!pkgPath.startsWith("packages/") || pkgPath.includes("node_modules")) continue;
+        if (entry?.version !== version) {
+          checkVersion("typescript/package-lock.json", { line: 1, value: entry?.version }, version, `Lockfile ${pkgPath} version`);
+        }
+      }
+    } catch {
+      fail("typescript/package-lock.json", 1, "Invalid package-lock.json", "Restore a valid lockfile");
+    }
+  }
+  if (trackedSet.has("rust/Cargo.lock")) {
+    const lock = parseManifest("rust/Cargo.lock");
+    for (const pkg of lock?.data?.package ?? []) {
+      if (!pkg?.source && pkg?.version !== version) {
+        checkVersion("rust/Cargo.lock", { line: 1, value: pkg?.version }, version, `Cargo.lock package ${pkg?.name ?? "(unnamed)"} version`);
+      }
+    }
+  }
+}
+
 function checkVersions(files) {
   const changelog = read("CHANGELOG.md");
   const releaseLine = /^ {0,3}##\s+(\[?v?\d+[^\s]*)/;
@@ -542,23 +610,51 @@ function checkVersions(files) {
     return;
   }
   checkVersion(sdkIndex, first(linesOf(read(sdkIndex)), /^\*\*Status:\s*([^,\s*]+)/), version.split(".").slice(0, 2).join("."), "SDK specification version");
+  const trackedSet = new Set(files);
   for (const file of files) {
-    if (file.endsWith("package.json")) checkNodePackage(file, read(file), version);
-    else if (file.endsWith("Cargo.toml")) {
+    if (file.endsWith("package.json")) {
+      const text = read(file);
+      if (file.startsWith("demos/")) {
+        try {
+          const pkg = nodeManifest(text);
+          if (pkg?.version !== version) {
+            const l = pkg?.version === undefined ? 1 : keyLines(text, [["version"]]).get(JSON.stringify(["version"])) ?? 1;
+            checkVersion(file, { line: l, value: pkg?.version }, version, "Demo package version");
+          }
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          fail(file, 1, "Invalid package JSON", "Restore a valid package manifest");
+        }
+      } else {
+        checkNodePackage(file, text, version);
+      }
+    } else if (file.endsWith("Cargo.toml")) {
       const manifest = parseManifest(file);
       if (manifest) checkCargo(file, manifest, version);
     }
   }
+  checkExtraReleaseVersions(version, trackedSet);
 }
 
 try {
-  const files = git("ls-files", "-z", "--", "*.md", "Cargo.toml", "*/Cargo.toml", ":(glob)typescript/packages/*/package.json")
-    .split("\0").filter(Boolean);
+  const files = git(
+    "ls-files", "-z", "--",
+    "*.md", "Cargo.toml", "*/Cargo.toml",
+    ":(glob)typescript/packages/*/package.json",
+    ":(glob)demos/**/package.json",
+    ".github/ISSUE_TEMPLATE/bug.yml",
+    "typescript/package-lock.json",
+    "rust/Cargo.lock",
+  ).split("\0").filter(Boolean);
   const markdown = files.filter((file) => file.endsWith(".md"));
   const statuses = new Map(markdown.filter((file) => adrFile.test(file)).map((file) => [file, adrStatus(read(file))]));
   checkAdrIndex(parseMarkdown(read(adrIndex)), statuses);
   for (const file of markdown) {
-    if (!historicalGaps.test(file)) checkGaps(file, parseMarkdown(read(file)));
+    const text = read(file);
+    const tree = parseMarkdown(text);
+    if (!historicalGaps.test(file)) checkGaps(file, tree);
+    checkRfc2119(file, tree);
+    if (skillFile.test(file)) checkSkillFrontmatter(file, text);
   }
   checkVersions(files);
   console.log(`${markdown.length} tracked Markdown files and ${files.length - markdown.length} package manifests checked. Failures: ${bad}.`);

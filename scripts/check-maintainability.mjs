@@ -10,21 +10,114 @@ const baselineFile = "scripts/maintainability-baseline.json";
 const sources = ["*.rs", "*.ts", "*.tsx", "*.go", "*.py", "*.mjs", "*.js"];
 const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
-function sourceSizes() {
+function sourceFiles() {
   const files = git("ls-files", "-z", "--", ...sources).split("\0").filter(Boolean);
-  const sizes = new Map();
+  const out = new Map();
   for (const file of files) {
     if (file.startsWith("typescript/packages/ma/vendor/") || file.split("/").includes("node_modules")) continue;
     if (file.endsWith(".pb.go") || file.endsWith(".d.ts")) continue;
     try {
       const text = readFileSync(join(root, file), "utf8");
       const lines = (text.match(/\n/g)?.length ?? 0) + Number(text.length > 0 && !text.endsWith("\n"));
-      sizes.set(file, lines);
+      out.set(file, { lines, text });
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
   }
+  return out;
+}
+
+function sourceSizes(files = sourceFiles()) {
+  const sizes = new Map();
+  for (const [file, { lines }] of files) sizes.set(file, lines);
   return sizes;
+}
+
+const todoMarker = /\b(?:TODO|FIXME)\b/;
+
+// Extract comment slices with their 1-based line numbers, skipping string literals.
+function findTodoComments(file, text) {
+  const hits = [];
+  const python = file.endsWith(".py");
+  let line = 1;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\n") { line++; i++; continue; }
+    if (python && ch === "#") {
+      const end = text.indexOf("\n", i);
+      const slice = end === -1 ? text.slice(i) : text.slice(i, end);
+      if (todoMarker.test(slice)) hits.push(line);
+      i = end === -1 ? text.length : end;
+      continue;
+    }
+    if (!python && ch === "/" && text[i + 1] === "/") {
+      const end = text.indexOf("\n", i);
+      const slice = end === -1 ? text.slice(i) : text.slice(i, end);
+      if (todoMarker.test(slice)) hits.push(line);
+      i = end === -1 ? text.length : end;
+      continue;
+    }
+    if (!python && ch === "/" && text[i + 1] === "*") {
+      let j = i + 2;
+      let commentLine = line;
+      while (j < text.length && !(text[j] === "*" && text[j + 1] === "/")) {
+        if (text[j] === "\n") commentLine++;
+        j++;
+      }
+      const slice = text.slice(i, j + 2);
+      const sliceLines = slice.split("\n");
+      for (let k = 0; k < sliceLines.length; k++) {
+        if (todoMarker.test(sliceLines[k])) hits.push(line + k);
+      }
+      line = commentLine;
+      i = Math.min(j + 2, text.length);
+      continue;
+    }
+    if (ch === '"' || ch === "'" || (!python && ch === "`")) {
+      const quote = ch;
+      if (python && text.slice(i, i + 3) === quote.repeat(3)) {
+        i += 3;
+        while (i < text.length && text.slice(i, i + 3) !== quote.repeat(3)) {
+          if (text[i] === "\\") i += 2;
+          else { if (text[i] === "\n") line++; i++; }
+        }
+        i = Math.min(i + 3, text.length);
+        continue;
+      }
+      // Rust lifetimes / char literals like `'a` or `'static`: only treat `'` as string in Rust if closed on same line with escape or single char.
+      if (quote === "'" && file.endsWith(".rs")) {
+        if (text[i + 1] === "\\" && text[i + 3] === "'") { i += 4; continue; }
+        if (text[i + 1] !== "'" && text[i + 2] === "'") { i += 3; continue; }
+        i++;
+        continue;
+      }
+      i++;
+      while (i < text.length && text[i] !== quote) {
+        if (text[i] === "\\") { if (text[i + 1] === "\n") line++; i += 2; continue; }
+        if (text[i] === "\n") {
+          line++;
+          if (quote !== "`") break;
+        }
+        i++;
+      }
+      if (i < text.length && text[i] === quote) i++;
+      continue;
+    }
+    i++;
+  }
+  return hits;
+}
+
+function checkTodos(files) {
+  let bad = 0;
+  for (const [file, { text }] of files) {
+    for (const line of findTodoComments(file, text)) {
+      console.error(`${file}:${line}: TODO/FIXME comment in source code. File a GitHub issue instead of leaving a TODO comment.`);
+      bad++;
+    }
+  }
+  return bad;
 }
 
 function readBaseline() {
@@ -55,7 +148,8 @@ function checkSizes(sizes, baseline) {
       console.error(`${path}: ${lines} lines. Split the file by concern to meet its ${allowed}-line baseline.`);
       bad++;
     } else if (lines < allowed) {
-      console.log(`${path}: ${lines} lines, down from ${allowed}. Lower its entry in ${baselineFile} to ${lines}.`);
+      console.error(`${path}: ${lines} lines, down from ${allowed}. Lower its entry in ${baselineFile} to ${lines}.`);
+      bad++;
     }
   }
   for (const file of baseline.keys()) {
@@ -74,16 +168,22 @@ const closingKeyword = new RegExp(
   "i",
 );
 
-function checkCommits() {
+const singleLanguageIssue = /\bSingle-language:[ \t]+(?:(?:[\w.-]+\/[\w.-]+)?#\d+|https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+)\b/i;
+
+function mainRef() {
   const refs = git("for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/remotes/origin/main").split("\n");
   const main = ["refs/remotes/origin/main", "refs/heads/main"].find((ref) => refs.includes(ref));
-  if (!main) return 0;
-
+  if (!main) return null;
   try {
     git("merge-base", main, "HEAD");
   } catch {
     throw new Error(`Cannot find a merge base with ${main}. Fetch the shared history and retry.`);
   }
+  return main;
+}
+
+function checkCommits(main) {
+  if (!main) return 0;
   let bad = 0;
   // A commit message cannot hold a NUL byte, so NULs separate the fields exactly.
   const fields = git("log", "-z", "--format=%h%x00%s%x00%B", `${main}..HEAD`).split("\0");
@@ -103,6 +203,25 @@ function checkCommits() {
   return bad;
 }
 
+function checkLockstep(main) {
+  if (!main) return 0;
+  const mergeBase = git("merge-base", main, "HEAD").trim();
+  const changed = git("diff", "--name-only", "-z", mergeBase).split("\0").filter(Boolean);
+  const rustChanged = changed.some((f) => /^rust\/crates\/.+\.rs$/.test(f));
+  const tsChanged = changed.some(
+    (f) => /^typescript\/packages\/.+\.(?:ts|tsx|js|mjs)$/.test(f) && !f.startsWith("typescript/packages/ma/vendor/"),
+  );
+  if (rustChanged === tsChanged) return 0;
+  const messages = git("log", "--format=%B", `${main}..HEAD`);
+  if (singleLanguageIssue.test(messages)) return 0;
+  const touched = rustChanged ? "rust/crates/" : "typescript/packages/";
+  const missing = rustChanged ? "typescript/packages/" : "rust/crates/";
+  console.error(
+    `lockstep: Branch changes ${touched} without ${missing} (ADR 0037). Apply the change to both languages, or add "Single-language: #N" to a commit message tracking the other language.`,
+  );
+  return 1;
+}
+
 try {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--write-baseline") {
@@ -110,8 +229,10 @@ try {
     writeFileSync(join(root, baselineFile), `${JSON.stringify(Object.fromEntries(entries), null, 2)}\n`);
     console.log(`Wrote ${entries.length} entries to ${baselineFile}`);
   } else if (args.length === 0) {
-    const sizes = sourceSizes();
-    const bad = checkSizes(sizes, readBaseline()) + checkCommits();
+    const files = sourceFiles();
+    const sizes = sourceSizes(files);
+    const main = mainRef();
+    const bad = checkSizes(sizes, readBaseline()) + checkTodos(files) + checkCommits(main) + checkLockstep(main);
     console.log(`${sizes.size} tracked source files checked. Failures: ${bad}.`);
     process.exitCode = bad ? 1 : 0;
   } else {

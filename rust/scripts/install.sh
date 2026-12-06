@@ -7,6 +7,11 @@ set -euo pipefail
 
 rust="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 repo="$(dirname "$rust")"
+if [ -f "$repo/.git" ] && [ "${MA_ALLOW_WORKTREE_INSTALL:-0}" != "1" ]; then
+  echo "install.sh: refusing to install from a linked git worktree ($repo)." >&2
+  echo "Run from the permanent main checkout so the Claude sidecar symlink survives worktree cleanup (set MA_ALLOW_WORKTREE_INSTALL=1 to override)." >&2
+  exit 2
+fi
 bin="${HOME}/.local/bin"
 share="${HOME}/.local/share/modular-agent/sidecars"
 mkdir -p "$bin" "$share"

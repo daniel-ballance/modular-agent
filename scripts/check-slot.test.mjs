@@ -260,7 +260,7 @@ ${signal ? "exec sleep 60" : ""}
     const logs = check.out.match(/^Step logs: (.+)$/m)[1];
     const base = signal ? callerTmp : join(box.env.HOME, ".cache/ma-std-tmp");
     assert.ok(readdirSync(base).some(name => join(base, name) === logs && name.startsWith("check-")));
-    const stepLog = join(logs, "rust__build_ma_and_fixture_program.log");
+    const stepLog = join(logs, "rust__fmt.log");
     if (signal) {
       for (let waited = 0; !existsSync(stepLog) || !readFileSync(stepLog, "utf8").includes("\n"); waited += 50) {
         assert.ok(waited < 10_000, `the rust step did not start: ${check.out}${check.err}`);
@@ -454,4 +454,28 @@ test("a fixture leaves the repository named by GIT_DIR and GIT_WORK_TREE unchang
   if (thrown) throw thrown;
   const inside = execFileSync("git", ["-C", fake.dir, "rev-parse", "--is-inside-work-tree"], { env: gitEnv(), encoding: "utf8" });
   assert.equal(inside.trim(), "true");
+});
+
+test("check.sh and stress.sh refuse exported GIT_DIR or GIT_WORK_TREE", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  for (const script of ["scripts/check.sh", "scripts/stress.sh"]) {
+    const res = spawnSync("bash", [join(repoRoot, script), "--help"], {
+      cwd: repoRoot,
+      env: { ...gitEnv(), GIT_DIR: "/tmp/fake.git" },
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 2);
+    assert.match(res.stderr, /refusing to run with GIT_DIR or GIT_WORK_TREE exported/);
+  }
+});
+
+test("check.sh rejects combining docs with a language lane", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const res = spawnSync("bash", [join(repoRoot, "scripts/check.sh"), "docs", "rust"], {
+    cwd: repoRoot,
+    env: gitEnv(),
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /combine language lanes without 'docs'/);
 });

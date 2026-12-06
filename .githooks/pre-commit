@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Prevent direct commits to main. Enable with: git config core.hooksPath .githooks
+set -euo pipefail
+
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+if [ "$branch" = "main" ] && [ "${MA_ALLOW_MAIN_COMMIT:-0}" != "1" ]; then
+  echo "pre-commit: refusing to commit directly to 'main'. Work on a branch (set MA_ALLOW_MAIN_COMMIT=1 to override)." >&2
+  exit 1
+fi
