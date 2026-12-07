@@ -55,14 +55,29 @@ test("a baselined file that grew fails", (t) => {
   assert.match(result.stderr, /large\.rs.*1003 lines\..*1002-line baseline/);
 });
 
-test("a baselined file that shrank passes with a note", (t) => {
+test("a baselined file that shrank fails until its baseline is lowered", (t) => {
   const repo = checkout(t);
   repo.write("large.py", "x\n".repeat(1001));
   repo.track("large.py");
   repo.baseline({ "large.py": 1002 });
   const result = repo.check();
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /large\.py.*Lower its entry .* to 1001/);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /large\.py.*Lower its entry .* to 1001/);
+});
+
+test("TODO and FIXME comments in tracked source fail, while string literals pass", (t) => {
+  const repo = checkout(t);
+  repo.write("ok.ts", 'const s = "TODO: inside string";\nconst r = `FIXME: template`;\n');
+  repo.write("bad.rs", "fn f<'a>(_x: &'a str) {\n  // TODO: move to issue\n}\n");
+  repo.write("bad.py", 'x = "TODO: ok"\n# FIXME: file an issue\n');
+  repo.write("block.js", "/*\n * TODO: fix later\n */\n");
+  repo.track("ok.ts", "bad.rs", "bad.py", "block.js");
+  const result = repo.check();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /bad\.rs:2: TODO\/FIXME comment in source code/);
+  assert.match(result.stderr, /bad\.py:2: TODO\/FIXME comment in source code/);
+  assert.match(result.stderr, /block\.js:2: TODO\/FIXME comment in source code/);
+  assert.doesNotMatch(result.stderr, /ok\.ts/);
 });
 
 test("baseline entries for deleted files or files back within the limit fail", (t) => {
@@ -281,4 +296,32 @@ test("a fixture leaves the repository named by GIT_DIR and GIT_WORK_TREE unchang
   assert.deepEqual(repositoryState(witness), before);
   if (thrown) throw thrown;
   assert.equal(result.status, 0, result.stderr);
+});
+
+test("single-language crate/package change fails lockstep unless tracked with Single-language: #N", (t) => {
+  const repo = checkout(t);
+  repo.commit("Start");
+  repo.git("switch", "-q", "-c", "topic");
+  repo.write("rust/crates/demo/src/lib.rs", "pub fn ok() {}\n");
+  repo.track("rust/crates/demo/src/lib.rs");
+  repo.commit("Change Rust only");
+  const single = repo.check();
+  assert.equal(single.status, 1);
+  assert.match(single.stderr, /lockstep: Branch changes rust\/crates\/ without typescript\/packages\//);
+
+  repo.commit("Track TS follow-up\n\nSingle-language: #296");
+  const tracked = repo.check();
+  assert.equal(tracked.status, 0, tracked.stderr);
+});
+
+test("dual-language crate/package change passes lockstep check", (t) => {
+  const repo = checkout(t);
+  repo.commit("Start");
+  repo.git("switch", "-q", "-c", "topic");
+  repo.write("rust/crates/demo/src/lib.rs", "pub fn ok() {}\n");
+  repo.write("typescript/packages/demo/src/index.ts", "export const ok = true;\n");
+  repo.track("rust/crates/demo/src/lib.rs", "typescript/packages/demo/src/index.ts");
+  repo.commit("Change both languages");
+  const both = repo.check();
+  assert.equal(both.status, 0, both.stderr);
 });

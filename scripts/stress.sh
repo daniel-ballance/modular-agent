@@ -3,6 +3,11 @@
 # Usage: scripts/stress.sh N [check.sh options]
 set -euo pipefail
 
+if [ -n "${GIT_DIR:-}" ] || [ -n "${GIT_WORK_TREE:-}" ]; then
+  echo "stress.sh: refusing to run with GIT_DIR or GIT_WORK_TREE exported; test fixtures invoke git." >&2
+  exit 2
+fi
+
 usage='Usage: scripts/stress.sh N [check.sh options] (N must be a positive integer)'
 case "${1:-}" in -h|--help) echo "$usage"; exit 0 ;; esac
 if [[ ! ${1:-} =~ ^[1-9][0-9]{0,8}$ ]]; then
@@ -12,7 +17,7 @@ fi
 count=$1; shift
 for arg in "$@"; do
   case "$arg" in
-    --quick|--serial|rust|typescript) ;;
+    --quick|--serial|rust|typescript|docs) ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac

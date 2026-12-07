@@ -441,3 +441,38 @@ test("a fixture leaves the repository named by GIT_DIR and GIT_WORK_TREE unchang
   assert.deepEqual(repositoryState(witness), before);
   if (thrown) throw thrown;
 });
+
+test("release versions check demos package.json, README status, bug.yml, package-lock and Cargo.lock", (t) => {
+  const repo = checkout(t);
+  repo.track("demos/ops-desk/host/package.json", '{"name":"ops","version":"0.3.1"}\n');
+  repo.track("README.md", "# Modular Agent\n\nStatus: **0.3.1, dev.**\n");
+  repo.track(".github/ISSUE_TEMPLATE/bug.yml", "placeholder: ma 0.3.1 (rust)\n");
+  repo.track("typescript/package-lock.json", JSON.stringify({ packages: { "packages/core": { version: "0.3.1" } } }));
+  repo.track("rust/Cargo.lock", '[[package]]\nname = "modular-agent"\nversion = "0.3.1"\n');
+  repo.check([
+    "demos/ops-desk/host/package.json:1: Demo package version is \"0.3.1\"",
+    "README.md:3: README status version is \"0.3.1\"",
+    ".github/ISSUE_TEMPLATE/bug.yml:1: Bug template ma --version example is \"0.3.1\"",
+    "typescript/package-lock.json:1: Lockfile packages/core version is \"0.3.1\"",
+    "rust/Cargo.lock:1: Cargo.lock package modular-agent version is \"0.3.1\"",
+  ]);
+});
+
+test("RFC 2119 uppercase keywords fail outside normative docs unless backticked", (t) => {
+  const repo = checkout(t);
+  repo.track("docs/contracts.md", "A build MUST pass.\n");
+  repo.track("CONTRIBUTING.md", "Use `MUST` only in specs. Do not write SHOULD in prose.\n");
+  repo.check([
+    "CONTRIBUTING.md:1: RFC 2119 keyword \"SHOULD\" outside a normative document",
+  ]);
+});
+
+test("skill files must have frontmatter matching their directory name and a description", (t) => {
+  const repo = checkout(t);
+  repo.track(".agents/skills/good-skill/SKILL.md", "---\nname: good-skill\ndescription: Works.\n---\n\n# Good\n");
+  repo.track(".agents/skills/bad-skill/SKILL.md", "---\nname: wrong-name\ndescription:\n---\n\n# Bad\n");
+  repo.check([
+    ".agents/skills/bad-skill/SKILL.md:1: Skill frontmatter name is \"wrong-name\"",
+    ".agents/skills/bad-skill/SKILL.md:1: Skill frontmatter description is missing",
+  ]);
+});

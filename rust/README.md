@@ -2,11 +2,9 @@
 
 An agent build and SDK based on [production edition 3](../docs/adr/0021-production-edition.md) and [edition 4](../docs/adr/0023-edition-4-draft.md), accepted by [ADR 0027](../docs/adr/0027-sdk-0-1-and-edition-4.md). The Rust workspace has three parts:
 
-- **The base.** The Harness, the transient and durable Runtimes, ACP, the plugin host, history stores and the fixtures. This is the clean-room Rust build from the experiment (`modular-agent-rs` at `bc59845`), copied in unchanged and then extended. Its own notes are in [docs/clean-room](docs/clean-room/). Its binary is `modular-agent`, and it still passes every kit.
+- **The base.** The Harness, the transient and durable Runtimes, ACP, the plugin host, history stores and the fixtures (`crates/agent-base`, binary `modular-agent`).
 - **The standard configuration.** A coding agent in Pi's shape, built on the public Rust SDK and its official plugins. Its binary is `ma`. [ADR 0022](../docs/adr/0022-standard-configuration.md) records the decisions.
 - **The SDK.** [`crates/sdk`](crates/sdk/README.md), the library crate `modular-agent`. Compose agents with `Agent::builder()`, embed sessions or serve them over ACP, and write tools, hooks and commands that run in process or over the plugin binding. Use `testing::test_agent()` for offline tests. [`crates/sdk-scenarios`](crates/sdk-scenarios) runs the shared scenarios and builds `modular-agent-fixtures`.
-
-The base's binary crate is now `crates/agent-base`, package `agent-base`, so that the SDK can have the name `modular-agent`. The binary is still `modular-agent`; the clean-room notes use the old package name.
 
 ## The standard configuration
 
@@ -192,50 +190,4 @@ MODULAR_AGENT_DATA_DIR="$scratch" MODULAR_AGENT_SCRIPT="$scratch/script.json" \
 
 <a id="where-the-specification-was-silent"></a>
 
-## Rules added in edition 4
-
-Building `ma` exposed seven cases that edition 3 did not cover. [ADR 0023](../docs/adr/0023-edition-4-draft.md) records the edition 4 rules. This build implements all seven:
-
-| Rule | Where it lives here |
-|---|---|
-| A tool can start a nested call, in process or over the plugin binding (`host/tools/list`, `host/tools/call`) | `Runtime::nested_tool` in `runtime-engine`; the host side in `plugin-stdio`; the fixture tool `nest` |
-| A nested call needs a registration that allows a plugin as caller, not a place in the model's offer | `nested_tool_definitions` in `agent-api` |
-| A nested call is never left open; nesting is at most 4 deep | `runtime-engine` |
-| `modelTools` is a standard setting (`model_tools` in this build's settings files) | `agent-harness`, `agent-api::portable` |
-| An ACP client is told a nested call's parent | `interface-acp` |
-| `env/list` and `host/env/list` | `WorkingEnvironment::list_dir`, `plugin-stdio` |
-| A cancelled Provider request sends no response callback; an unlisted reasoning level is lowered, never raised; `outOfReach` text is for people | `modular-agent`, `@modular-agent/claude` |
-
-See the [SDK's checks](crates/sdk/README.md#what-is-checked) for the scenario matrix.
-
-## Changes to the base since the seed
-
-Beyond the draft rules, these defects in the seeded build were fixed:
-
-- **A result with no call in the model's context is left out of it,** as shared data requires. The seed showed the model a call the UI had made.
-- **A tool result reads the same before and after a reopen.** The seed put the status in front of the text while the session was live and not after it was reloaded, so a restart changed the model's context.
-- **A command's deadline belongs to the working environment** (`WorkingEnvironment::exec`), so a remote environment enforces it where the command runs.
-- **Tool results can carry content beyond text,** such as an image, live and through the store.
-- **A Provider's credential goes only to the plugin that claimed its name** at load (`Registrar::claim_credentials`). Both credential stores refuse a sign-in to anyone else, and a second plugin claiming a held name fails to load.
-- **Strong-containment kit check:** Cancelling a `setsid` escapee after it opened its heartbeat with `>` but before it wrote the timestamp left an empty file. The kit reported a changing heartbeat even though the process was stopped. Gating the second write at that boundary reproduced the failure. [Command lifetime](../docs/bindings/plugin.md#command-lifetime) requires stopping descendants, not completing an interrupted write: the kit now requires a heartbeat before cancel and checks that its append-only length stops changing. Rust containment code is unchanged.
-- **Lint:** `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` are clean.
-
-## Layout
-
-```text
-rust/
-  crates/
-    agent-api, agent-harness, runtime-*        the base
-    interface-*, history-*, plugin-stdio, ...  the base
-    sdk, tools-files, sdk-mcp                  SDK and official file/MCP plugins
-    mcp-client                                 shared MCP transport
-    tools-code                                 standard: codemode
-    credentials-auth                           standard: named credentials and staging
-    standard                                   standard: composition, prompt, skills, MCP config, the ma binary
-  scripts/                                     fixtures and install.sh
-  docs/clean-room/                             the base build's own notes and gap log
-  conformance -> ../conformance                the kits
-typescript/packages/claude/                    the Claude Provider, in TypeScript
-```
-
-To swap a part, change `builder` in [`crates/standard/src/lib.rs`](crates/standard/src/lib.rs): it is the one place that names the plugins.
+Edition 4 rules are specified in [ADR 0023](../docs/adr/0023-edition-4-draft.md) and checked by the [SDK's checks](crates/sdk/README.md#what-is-checked). To swap a part in `ma`, change `builder` in [`crates/standard/src/lib.rs`](crates/standard/src/lib.rs).

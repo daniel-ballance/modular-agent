@@ -1,30 +1,43 @@
 #!/usr/bin/env bash
 # Run the local checks. See CONTRIBUTING.md for the tools and how to start a long run.
 #
-#   scripts/check.sh [--quick] [--serial] [rust|typescript ...]
+#   scripts/check.sh [--quick] [--serial] [rust|typescript|docs ...]
 #   --quick    Builds, lint, SDK suites and cross-language checks; skips the full binding kits.
 #   --serial   Run one step at a time in the original order.
+#   docs       Run only the docs lane (links, maintainability, docs state, script tests).
 #
-# With no language arguments, run both languages. Cross-language checks need both.
+# With no lane arguments, run both languages and the docs lane. Cross-language checks need both.
 set -uo pipefail
+
+if [ -n "${GIT_DIR:-}" ] || [ -n "${GIT_WORK_TREE:-}" ]; then
+  echo "check.sh: refusing to run with GIT_DIR or GIT_WORK_TREE exported; test fixtures invoke git." >&2
+  exit 2
+fi
+unset CARGO_INCREMENTAL
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo" || exit 1
 
 quick=false
 serial=false
+docs_only=false
 languages=()
 for arg in "$@"; do
   case "$arg" in
     --quick) quick=true ;;
     --serial) serial=true ;;
+    docs) docs_only=true ;;
     rust|typescript)
       [[ " ${languages[*]} " == *" $arg "* ]] || languages+=("$arg") ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print } /^set / { exit }' "$0"; exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
-[ ${#languages[@]} -eq 0 ] && languages=(rust typescript)
+if $docs_only && [ ${#languages[@]} -gt 0 ]; then
+  echo "check.sh: combine language lanes without 'docs' (the docs lane already runs with every language)." >&2
+  exit 2
+fi
+if ! $docs_only && [ ${#languages[@]} -eq 0 ]; then languages=(rust typescript); fi
 want() { [[ " ${languages[*]} " == *" $1 "* ]]; }
 both=false; if want rust && want typescript; then both=true; fi
 
@@ -135,14 +148,19 @@ plan() {
     if $both; then scope=; telemetry_label='every placement'; fi
   fi
   # The reference checks use the telemetry kit's receiver, so --quick needs it too.
-  step setup "kits: npm ci (acp, tools, telemetry)" bash -c 'for kit in acp tools telemetry; do npm ci --silent --prefix "conformance/$kit" || exit; done'
+  if ! $docs_only; then
+    step setup "kits: npm ci (acp, tools, telemetry)" bash -c 'for kit in acp tools telemetry; do npm ci --silent --prefix "conformance/$kit" || exit; done'
+  fi
   step setup "docs: npm ci (parsers)" npm ci --silent --prefix scripts
-  step setup "ACP kit: runner tests" npm test --silent --prefix conformance/acp
+  if ! $docs_only; then
+    step setup "ACP kit: runner tests" npm test --silent --prefix conformance/acp
+  fi
 
+  step rust "rust: fmt" bash -c "cd rust && mise exec -- cargo fmt --all -- --check"
   step rust "rust: build ma and fixture program" bash -c "cd rust && mise exec -- cargo build -q -p standard --bin ma && mise exec -- cargo build -q -p agent-base && mise exec -- cargo build -q -p sdk-scenarios --bin modular-agent-fixtures && mise exec -- cargo build -q -p sdk-scenarios --example named_callers"
   step typescript "typescript: npm ci and build" bash -c "cd typescript && npm ci --silent && rm -rf packages/*/dist && npm run -s build"
 
-  step rust "rust: fmt and clippy" bash -c "cd rust && mise exec -- cargo fmt --all -- --check && mise exec -- cargo clippy -q --workspace --all-targets -- -D warnings"
+  step rust "rust: clippy" bash -c "cd rust && mise exec -- cargo clippy -q --workspace --all-targets -- -D warnings"
   step docs "docs: relative links resolve" node scripts/check-links.mjs
   step docs "docs: maintainability" node scripts/check-maintainability.mjs
   step docs "docs: maintainability tests" node --test scripts/check-maintainability.test.mjs
@@ -151,6 +169,7 @@ plan() {
   step docs "docs: review candidate tests" node --test scripts/docs-review.test.mjs
   step docs "docs: check slot tests" node --test scripts/check-slot.test.mjs
   step docs "docs: point ref guard tests" node --test scripts/point-refs.test.mjs
+  step docs "docs: meta-analysis tests" node --test scripts/ma-meta-analysis.test.mjs
 
   if $quick; then
     step rust "rust: SDK tests" bash -c "cd rust && mise exec -- cargo test -q -p modular-agent -p standard -- --test-threads=1"
@@ -210,7 +229,7 @@ else
   # Each lane stops its own step before it exits, so it cannot start another
   # one while the parent is tearing down the run.
   stop_child=terminate
-  for language in "${languages[@]}"; do
+  for language in ${languages[@]+"${languages[@]}"}; do
     {
       stop_child=kill_tree
       trap 'stop_run 143' TERM
@@ -226,7 +245,7 @@ else
   plan shared
 fi
 selection=serial step shared "tests: no environment refs in the enclosing repository" check_test_refs
-if ! $both; then
+if ! $both && ! $docs_only; then
   echo "(cross-language steps skipped: they need both languages)"
 fi
 shopt -s nullglob
